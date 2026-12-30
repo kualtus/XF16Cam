@@ -1,4 +1,7 @@
 #include <stdio.h>
+#include <string.h>
+#include "xf16cam_ptz.h"
+#include "xf16cam_config.h"
 
 #include "kernel/os/os.h"
 #include "driver/chip/hal_gpio.h"
@@ -27,8 +30,10 @@
 #define VERTICAL_HOME_STEPS 1350
 #define PTZ_STEP_DELAY_MS 2
 
-volatile int g_ptz_ready;
-volatile int g_last_ptz_time;
+static _Atomic int g_ptz_ready;
+static OS_Thread_t g_motor_thread;
+enum { MOTOR_OFFLINE, MOTOR_IDLE, LEFT_CMD, RIGHT_CMD, UP_CMD, DOWN_CMD, HOME_CMD };
+static _Atomic int g_command;
 
 static const GPIO_Pin g_horizontal_motor_pins[4] = {
 	HORIZONTAL_MOTOR_BIT_3, HORIZONTAL_MOTOR_BIT_2,
@@ -45,7 +50,7 @@ static unsigned int g_horizontal_step;
 static unsigned int g_vertical_step;
 
 __xip_text
-void xf16cam_ptz_init(void)
+static void __attribute__((noinline)) xf16cam_ptz_init(void)
 {
 	unsigned int pin_index;
 
@@ -64,14 +69,13 @@ void xf16cam_ptz_init(void)
 	g_horizontal_step = 0;
 	g_vertical_step = 0;
 	g_ptz_ready = 1;
-	g_last_ptz_time = 0;
     printf("xf16cam PTZ: initialized\n");
 }
 
 //The stepper motors need to be powered down when the camera is going to sleep,
 //otherwise they will draw current, will be hot and drain the battery.
 __xip_text
-void xf16cam_ptz_power_down(void)
+static void xf16cam_ptz_power_down(void)
 {
 	unsigned int pin_index;
 
@@ -82,7 +86,6 @@ void xf16cam_ptz_power_down(void)
         HAL_GPIO_DeInit(MOTOR_GPIO_PORT, g_vertical_motor_pins[pin_index]);
 	}
 	g_ptz_ready = 0;
-	g_last_ptz_time = 0;
     printf("xf16cam PTZ: powered down\n");
 }
 
@@ -101,13 +104,16 @@ __xip_text
 static void ptz_move(const GPIO_Pin *pins, unsigned int *step,
 			    unsigned int steps, int direction)
 {
+	if (xf16cam_update_active())
+		return;
     if (!g_ptz_ready) {
         xf16cam_ptz_init();
     }
-    g_last_ptz_time = OS_TicksToMSecs(OS_GetTicks());
 	printf("xf16cam PTZ: moving %u steps %s\n", steps, direction > 0 ? "forward" : "backward");
 	unsigned int step_count;
 	for (step_count = 0; step_count < steps; ++step_count) {
+		if (xf16cam_update_active())
+			return;
 		if (direction > 0)
 			*step = (*step + 1U) % 8U;
 		else
@@ -119,36 +125,35 @@ static void ptz_move(const GPIO_Pin *pins, unsigned int *step,
 }
 
 __xip_text
-void ptz_move_left(void)
+static void ptz_move_left(void)
 {
 	ptz_move(g_horizontal_motor_pins, &g_horizontal_step, HORIZONTAL_STEPS, -1);
 }
 
 __xip_text
-void ptz_move_right(void)
+static void ptz_move_right(void)
 {
 	ptz_move(g_horizontal_motor_pins, &g_horizontal_step, HORIZONTAL_STEPS, 1);
 }
 
 __xip_text
-void ptz_move_up(void)
+static void ptz_move_up(void)
 {
 	ptz_move(g_vertical_motor_pins, &g_vertical_step, VERTICAL_STEPS, 1);
 }
 
 __xip_text
-void ptz_move_down(void)
+static void ptz_move_down(void)
 {
 	ptz_move(g_vertical_motor_pins, &g_vertical_step, VERTICAL_STEPS, -1);
 }
 
 __xip_text
-void ptz_move_home(void)
+static void ptz_move_home(void)
 {
 	if (!g_ptz_ready) {
 		xf16cam_ptz_init();
 	}
-	g_last_ptz_time = OS_TicksToMSecs(OS_GetTicks());
 	printf("xf16cam PTZ: homing to mechanical stops\n");
 	ptz_move(g_horizontal_motor_pins, &g_horizontal_step,
 	         HORIZONTAL_HOME_STEPS, -1);
@@ -163,6 +168,65 @@ void ptz_move_home(void)
 	g_horizontal_step = 0;
 	g_vertical_step = 0;
 	printf("xf16cam PTZ: homing complete\n");
+}
+
+/* Only this task touches motor pins. Keep the command occupied for
+ * the entire move and start the idle timeout after the last step. */
+__xip_text
+static void motor_task(void *arg)
+{
+	uint32_t last;
+	(void)arg;
+	xf16cam_ptz_init();
+	last = OS_TicksToMSecs(OS_GetTicks());
+	g_command = MOTOR_IDLE;
+	for (;;) {
+		int command = g_command;
+		if (command == MOTOR_IDLE) {
+			if (g_ptz_ready && (xf16cam_update_active() ||
+			    OS_TicksToMSecs(OS_GetTicks()) - last >= PTZ_IDLE_TIMEOUT_MS))
+				xf16cam_ptz_power_down();
+			OS_MSleep(20);
+			continue;
+		}
+		switch (command) {
+		case LEFT_CMD: ptz_move_left(); break;
+		case RIGHT_CMD: ptz_move_right(); break;
+		case UP_CMD: ptz_move_up(); break;
+		case DOWN_CMD: ptz_move_down(); break;
+		case HOME_CMD: ptz_move_home(); break;
+		}
+		if (xf16cam_update_active() && g_ptz_ready)
+			xf16cam_ptz_power_down();
+		last = OS_TicksToMSecs(OS_GetTicks());
+		g_command = MOTOR_IDLE;
+	}
+}
+
+__xip_text
+int xf16cam_ptz_start(void)
+{
+	return OS_ThreadCreate(&g_motor_thread, "xf16cam-ptz", motor_task, NULL,
+	                       OS_THREAD_PRIO_APP, 2048) == OS_OK ? 0 : -1;
+}
+
+__xip_text
+int xf16cam_ptz_submit(const char *direction)
+{
+	int command = !strcmp(direction, "left") ? LEFT_CMD :
+	              !strcmp(direction, "right") ? RIGHT_CMD :
+	              !strcmp(direction, "up") ? UP_CMD :
+	              !strcmp(direction, "down") ? DOWN_CMD :
+	              !strcmp(direction, "home") ? HOME_CMD : MOTOR_OFFLINE;
+	int expected = MOTOR_IDLE;
+	return command != MOTOR_OFFLINE && !xf16cam_update_active() &&
+	       __atomic_compare_exchange_n(&g_command, &expected, command, 0,
+	                                   __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 0 : -1;
+}
+
+int xf16cam_ptz_idle(void)
+{
+	return g_command <= MOTOR_IDLE && !g_ptz_ready;
 }
 
 #endif

@@ -192,11 +192,6 @@ static void xf16cam_board_task(void *arg)
 		#ifdef NO_PTZ
 		int mode_pressed = xf16cam_board_mode_button_pressed();
 		#else
-		if(g_ptz_ready && g_last_ptz_time != 0 &&
-			OS_TicksToMSecs(OS_GetTicks()) - g_last_ptz_time > PTZ_IDLE_TIMEOUT_MS) {
-			g_last_ptz_time = 0;
-			xf16cam_ptz_power_down();
-		}
 		int mode_pressed = 0;
 		#endif
 		int reset_pressed = xf16cam_board_reset_button_pressed();
@@ -326,7 +321,8 @@ int xf16cam_board_init(void)
 	#ifdef NO_PTZ
 	HAL_GPIO_Init(XF16CAM_GPIO_PORT, XF16CAM_MODE_BUTTON_PIN, &input);
 	#else
-	xf16cam_ptz_init();
+	if (xf16cam_ptz_start() != 0)
+		printf("xf16cam PTZ worker unavailable\n");
 	HAL_GPIO_Init(GPIO_PORT_A, XF16CAM_IR_LED_PIN, &output);
 	HAL_GPIO_WritePin(GPIO_PORT_A, XF16CAM_IR_LED_PIN, GPIO_PIN_LOW);
 	#endif
@@ -377,11 +373,6 @@ void xf16cam_board_prepare_sleep(void)
 #ifndef XF16CAM_KEMENT
 	HAL_GPIO_WritePin(XF16CAM_GPIO_PORT, XF16CAM_LED_PIN, GPIO_PIN_LOW);
 #endif
-	#ifndef NO_PTZ
-	if (g_ptz_ready) {
-		xf16cam_ptz_power_down();
-	}
-	#endif
 }
 
 __xip_text

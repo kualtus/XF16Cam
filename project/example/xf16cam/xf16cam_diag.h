@@ -10,6 +10,7 @@ enum xf16cam_diag_field {
 
 void xf16cam_diag_init(void);
 void xf16cam_diag_note(enum xf16cam_diag_field field, uint32_t value);
+uint32_t xf16cam_diag_invalid_fields(void);
 const uint32_t *xf16cam_diag_previous(void);
 
 #endif

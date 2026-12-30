@@ -23,7 +23,13 @@ int main(void)
 	record.tag ^= 1;
 	begin_record(1);
 	assert(!xf16cam_diag_previous());
+	xf16cam_diag_note(DIAG_EXCEPTION, 6);
 	record.words[DIAG_PC].value ^= 1;
+	begin_record(1);
+	assert(xf16cam_diag_previous() && previous[DIAG_EXCEPTION] == 6);
+	assert(previous[DIAG_PC] == 0 && xf16cam_diag_invalid_fields() == (1U << DIAG_PC));
+	record.words[DIAG_PC].value ^= 1;
+	record.words[DIAG_FEED].value ^= 1;
 	begin_record(1);
 	assert(!xf16cam_diag_previous());
 	begin_record(1);

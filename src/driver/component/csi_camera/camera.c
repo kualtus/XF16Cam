@@ -47,7 +47,7 @@ typedef struct {
 	uint32_t encode_len;
 	OS_Mutex_t lock;
 	OS_Semaphore_t sem;
-	uint8_t    sem_wait;
+	volatile uint8_t sem_wait;
 	CAMERA_Mgmt *mem_mgmt;
 	SENSOR_Func sensor_func;
 	SENSOR_ConfigParam sensor_param;
@@ -168,14 +168,17 @@ static int CAMERA_GetImage(CAMERA_OutFmt fmt, CAMERA_JpegBuffInfo *info, uint8_t
 			return len;
 	}
 
+	/* The completion interrupt can run before StartCapture returns. */
+	priv->out_fmt = fmt;
+	priv->sem_wait = 1;
 	if (HAL_CSI_StartCapture(CSI_CAP_STILL) != HAL_OK) {
+		priv->sem_wait = 0;
 		CAMERA_ERR("start cap still mode fail\n");
 		return -1;
 	}
 
-	priv->out_fmt = fmt;
-	priv->sem_wait = 1;
 	if (OS_SemaphoreWait(&priv->sem, timeout_ms) != OS_OK) {
+		priv->sem_wait = 0;
 		CAMERA_ERR("sem wait fail\n");
 		return -1;
 	}

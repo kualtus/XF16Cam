@@ -6,8 +6,7 @@
 #include "driver/chip/hal_prcm.h"
 #endif
 
-/* A separate writer per field. Reject a torn record rather than present
- * a mixture of SRAM debris and diagnostics as a previous boot. */
+/* Preserve independently checked fields if reset interrupts a write. */
 struct diag_word {
 	uint32_t value;
 	uint32_t check;
@@ -19,6 +18,7 @@ static volatile struct {
 } record __attribute__((section(".xf16_diag")));
 static uint32_t previous[DIAG_COUNT];
 static int available;
+static uint32_t invalid_fields;
 
 static uint32_t check(unsigned field, uint32_t value)
 {
@@ -41,13 +41,24 @@ static void begin_record(int warm)
 		tag = tag * 33U + (unsigned char)*v++;
 	available = warm && record.tag == tag;
 	record.tag = 0;
+	invalid_fields = 0;
 	for (i = 0; i < DIAG_COUNT; ++i) {
 		previous[i] = record.words[i].value;
-		if (record.words[i].check != check(i, previous[i]))
-			available = 0;
+		if (record.words[i].check != check(i, previous[i])) {
+			invalid_fields |= 1U << i;
+			previous[i] = 0;
+		}
 		xf16cam_diag_note(i, 0);
 	}
+	/* Reject widespread damage. Never present an unchecked value. */
+	if (invalid_fields && (invalid_fields & (invalid_fields - 1U)))
+		available = 0;
 	record.tag = tag;
+}
+
+uint32_t xf16cam_diag_invalid_fields(void)
+{
+	return available ? invalid_fields : 0;
 }
 
 const uint32_t *xf16cam_diag_previous(void)

@@ -24,12 +24,14 @@
 
 #include "xf16cam_config.h"
 #include "xf16cam_audio.h"
+#include "xf16cam_audio_ring.h"
 #include "xf16cam_board.h"
 #include "xf16cam_diag.h"
 #include "xf16cam_http.h"
 #include "xf16cam_log.h"
 #include "xf16cam_media.h"
 #include "xf16cam_net.h"
+#include "xf16cam_ptz.h"
 #include "xf16cam_rail.h"
 #include "xf16cam_rtsp_parser.h"
 #include "xf16cam_sensor.h"
@@ -87,6 +89,10 @@ static CAMERA_Mgmt mem_mgmt;
 static OS_Mutex_t g_camera_lock;
 static int g_camera_lock_ready;
 static int g_camera_initialized;
+static _Atomic int g_capture_failed;
+static _Atomic int g_camera_seen;
+static int g_probe_failed;
+static uint32_t g_probe_failure_ms;
 static _Atomic uint32_t g_camera_users;	/* read by the board task */
 /* The capture arena holds a single JPEG buffer; serialize capture-through-send
  * so a second client can't overwrite it while another client is still reading it. */
@@ -273,6 +279,7 @@ static int xf16cam_camera_manager_init(void)
 		return -1;
 	}
 	g_camera_initialized = 1;
+	g_camera_seen = 1;
 	return 0;
 }
 
@@ -284,15 +291,21 @@ static int xf16cam_camera_acquire(void)
 	if (!g_camera_lock_ready || xf16cam_update_active() ||
 	    OS_MutexLock(&g_camera_lock, OS_WAIT_FOREVER) != OS_OK)
 		return -1;
-	if (xf16cam_update_active())
+	if (xf16cam_update_active() || g_capture_failed)
 		goto out;
 	if (!g_camera_initialized) {
+		if (g_probe_failed && OS_TicksToMSecs(OS_GetTicks()) - g_probe_failure_ms < 2000U)
+			goto out;
 		if (xf16_board_camera_power_prepare() != 0)
 			goto out;
 		if (camera_init() != 0) {
+			g_probe_failure_ms = OS_TicksToMSecs(OS_GetTicks());
+			g_probe_failed = 1;
 			xf16_board_camera_power_down();
 			goto out;
 		}
+		g_probe_failed = 0;
+		g_camera_seen = 1;
 		g_camera_initialized = 1;
 	}
 	/* Only the first viewer starts a new capture deadline. A reconnect
@@ -317,6 +330,7 @@ static void xf16cam_camera_release(void)
 	if (g_camera_users == 0 && g_camera_initialized) {
 		camera_deinit();
 		g_camera_initialized = 0;
+		g_capture_failed = 0;
 		printf("xf16cam camera: idle; camera rail reference released\n");
 	}
 	OS_MutexUnlock(&g_camera_lock);
@@ -424,10 +438,15 @@ static int xf16cam_parse_jpeg(const uint8_t *jpeg, uint32_t len, XF16CamJpeg *ou
 	return out->scan_len ? 0 : -1;
 }
 
-static int xf16cam_send_all(int fd, const void *data, uint32_t len)
+/* Keep one deadline across fragments and partial writes. An in-flight
+ * send is also bounded by SO_SNDTIMEO. */
+static int xf16cam_send_since(int fd, const void *data, uint32_t len, uint32_t start)
 {
 	const uint8_t *p = data;
 	while (len) {
+		if (xf16cam_update_active() ||
+		    OS_TicksToMSecs(OS_GetTicks()) - start >= XF16CAM_RTSP_IO_TIMEOUT_MS)
+			return -1;
 		int n = send(fd, p, len, 0);
 		if (n <= 0)
 			return -1;
@@ -435,6 +454,11 @@ static int xf16cam_send_all(int fd, const void *data, uint32_t len)
 		len -= (uint32_t)n;
 	}
 	return 0;
+}
+
+static int xf16cam_send_all(int fd, const void *data, uint32_t len)
+{
+	return xf16cam_send_since(fd, data, len, OS_TicksToMSecs(OS_GetTicks()));
 }
 
 /* Streaming sockets are otherwise transmit-only. A nonblocking receive catches
@@ -455,9 +479,14 @@ __xip_text
 static int xf16cam_capture_jpeg(CAMERA_JpegBuffInfo *info, uint8_t **jpeg,
 				uint32_t *jpeg_len)
 {
+	/* A timed-out engine must be torn down before reusing its semaphore
+	 * or JPEG arena. Other holders leave through their normal cleanup. */
+	if (g_capture_failed || xf16cam_update_active())
+		return -1;
 	xf16cam_diag_note(DIAG_CAPTURE, OS_TicksToMSecs(OS_GetTicks()));
 	xf16cam_sensor_prepare_capture();
 	if (HAL_CAMERA_CaptureImage(CAMERA_OUT_JPEG, info, 1) != 0) {
+		g_capture_failed = 1;
 		++g_media_info.capture_errors;
 		return -1;
 	}
@@ -503,7 +532,7 @@ static int xf16cam_mjpeg_stream(int fd)
 	static const char response[] =
 		"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=xf16frame\r\n"
 		"Cache-Control: no-store, no-transform\r\nPragma: no-cache\r\nConnection: close\r\n\r\n";
-	static const uint8_t eoi[] = { 0xff, 0xd9 };
+	static const uint8_t trailer[] = { 0xff, 0xd9, '\r', '\n' };
 	char part[112];
 
 	if (xf16cam_send_all(fd, response, sizeof(response) - 1) != 0)
@@ -529,15 +558,15 @@ static int xf16cam_mjpeg_stream(int fd)
 			continue;
 		}
 		eoi_len = jpeg_len >= 2 && jpeg[jpeg_len - 2] == 0xff &&
-		          jpeg[jpeg_len - 1] == 0xd9 ? 0 : sizeof(eoi);
+		          jpeg[jpeg_len - 1] == 0xd9 ? 0 : 2;
 		length = XF16CAM_XIP_FORMAT(part, sizeof(part),
 		                            "--xf16frame\r\nContent-Type: image/jpeg\r\nContent-Length: %lu\r\n\r\n",
 		                            (unsigned long)(jpeg_len + eoi_len));
+		uint32_t start = OS_TicksToMSecs(OS_GetTicks());
 		failed = length <= 0 || length >= (int)sizeof(part) ||
-		         xf16cam_send_all(fd, part, length) != 0 ||
-		         xf16cam_send_all(fd, jpeg, jpeg_len) != 0 ||
-		         (eoi_len != 0 && xf16cam_send_all(fd, eoi, eoi_len) != 0) ||
-		         xf16cam_send_all(fd, "\r\n", 2) != 0;
+		         xf16cam_send_since(fd, part, length, start) != 0 ||
+		         xf16cam_send_since(fd, jpeg, jpeg_len, start) != 0 ||
+		         xf16cam_send_since(fd, trailer + 2 - eoi_len, 2 + eoi_len, start) != 0;
 		xf16cam_release_frame();
 		if (failed)
 			break;
@@ -573,18 +602,27 @@ int xf16cam_find_mjpeg_slot(void)
 }
 
 __xip_text
+int xf16cam_camera_seen(void)
+{
+	return g_camera_seen;
+}
+
+__xip_text
 int xf16cam_mjpeg_start(int fd)
 {
 	int timeout = XF16CAM_RTSP_IO_TIMEOUT_MS;
 
-	if (xf16cam_update_active())
+	if (!g_camera_lock_ready || !g_capture_lock_ready || xf16cam_update_active())
 		return -1;
 	int slot = xf16cam_find_mjpeg_slot();
 	if (slot < 0)
-		return -1;
+		return XF16CAM_MEDIA_FULL;
 	if (xf16cam_camera_acquire() != 0)
 		goto fail_slot;
-	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+	if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0) {
+		xf16cam_camera_release();
+		goto fail_slot;
+	}
 	g_mjpeg_clients[slot].fd = fd;
 	__sync_fetch_and_add(&g_mjpeg_active_count, 1);
 	if (OS_ThreadCreate(&g_mjpeg_clients[slot].thread, "xf16cam-mjpeg", xf16cam_mjpeg_task,
@@ -615,11 +653,11 @@ static int xf16cam_send_rtp_jpeg(int fd, const XF16CamJpeg *jpg,
 				 uint8_t channel)
 {
 	uint32_t offset = 0;
+	uint32_t start = OS_TicksToMSecs(OS_GetTicks());
 	while (offset < jpg->scan_len) {
-		uint8_t header[24];
-		uint8_t qheader[132];
+		uint8_t header[24 + 132];
 		uint32_t payload = jpg->scan_len - offset;
-		uint32_t extra = offset == 0 ? sizeof(qheader) : 0;
+		uint32_t extra = offset == 0 ? 132U : 0;
 		uint16_t interleaved_len;
 		int last;
 
@@ -647,16 +685,13 @@ static int xf16cam_send_rtp_jpeg(int fd, const XF16CamJpeg *jpg,
 		header[23] = (uint8_t)((jpg->height + 7) / 8);
 		(*sequence)++;
 
-		if (xf16cam_send_all(fd, header, sizeof(header)) != 0)
-			return -1;
 		if (offset == 0) {
-			qheader[0] = 0; qheader[1] = 0;
-			qheader[2] = 0; qheader[3] = 128;
-			memcpy(qheader + 4, jpg->qtables, 128);
-			if (xf16cam_send_all(fd, qheader, sizeof(qheader)) != 0)
-				return -1;
+			header[24] = 0; header[25] = 0;
+			header[26] = 0; header[27] = 128;
+			memcpy(header + 28, jpg->qtables, 128);
 		}
-		if (xf16cam_send_all(fd, jpg->scan + offset, payload) != 0)
+		if (xf16cam_send_since(fd, header, 24 + extra, start) != 0 ||
+		    xf16cam_send_since(fd, jpg->scan + offset, payload, start) != 0)
 			return -1;
 		offset += payload;
 	}
@@ -669,7 +704,10 @@ static int xf16cam_send_rtp_audio(int fd, uint16_t *sequence, uint32_t *cursor,
 	uint8_t packet[4 + 12 + XF16CAM_AUDIO_SAMPLES_PER_PACKET];
 	uint32_t timestamp;
 
-	while (xf16cam_audio_read(cursor, packet + 16, &timestamp) > 0) {
+	uint32_t start = OS_TicksToMSecs(OS_GetTicks());
+	for (unsigned sent = 0; xf16cam_audio_budget(sent, OS_TicksToMSecs(OS_GetTicks()) - start); ++sent) {
+		if (xf16cam_audio_read(cursor, packet + 16, &timestamp) <= 0)
+			break;
 		uint16_t interleaved_len = 12 + XF16CAM_AUDIO_SAMPLES_PER_PACKET;
 
 		packet[0] = '$'; packet[1] = channel;
@@ -928,7 +966,8 @@ static int xf16cam_stream_client(int fd, const char *ip)
 	session.audio_available = xf16cam_audio_info()->available != 0;
 	xf16cam_rtsp_parser_init(&parser);
 	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &receive_timeout, sizeof(receive_timeout));
-	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof(send_timeout));
+	if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof(send_timeout)) != 0)
+		return -1;
 	while (!playing && !xf16cam_update_active()) {
 		const char *request;
 		int action;
@@ -988,6 +1027,11 @@ static int xf16cam_stream_client(int fd, const char *ip)
 				goto stopped;
 		}
 
+		/* Never wait on audio with the sole JPEG buffer locked. */
+		if (session.audio_setup &&
+		    xf16cam_send_rtp_audio(fd, &audio_sequence, &audio_cursor,
+		                             session.audio_channel) != 0)
+			break;
 		if (!g_capture_lock_ready ||
 		    OS_MutexLock(&g_capture_lock, OS_WAIT_FOREVER) != OS_OK)
 			break;
@@ -1003,12 +1047,6 @@ static int xf16cam_stream_client(int fd, const char *ip)
 			printf("xf16cam invalid jpeg: index=%u len=%lu\n",
 			       info.buff_index, (unsigned long)jpeg_len);
 			continue;
-		}
-		if (session.audio_setup &&
-		    xf16cam_send_rtp_audio(fd, &audio_sequence, &audio_cursor,
-		                             session.audio_channel) != 0) {
-			xf16cam_release_frame();
-			break;
 		}
 		if (xf16cam_send_rtp_jpeg(fd, &jpg, &sequence, timestamp,
 		                            session.video_channel) != 0) {
@@ -1126,6 +1164,12 @@ int xf16cam_media_quiesce_for_update(uint32_t timeout_ms)
 	uint32_t start = OS_TicksToMSecs(OS_GetTicks());
 
 	while (OS_TicksToMSecs(OS_GetTicks()) - start < timeout_ms) {
+#ifndef NO_PTZ
+		if (!xf16cam_ptz_idle()) {
+			OS_MSleep(10);
+			continue;
+		}
+#endif
 		if (g_mjpeg_active_count == 0 && g_rtsp_active_count == 0 &&
 		    xf16cam_audio_update_ready())
 			return 0;

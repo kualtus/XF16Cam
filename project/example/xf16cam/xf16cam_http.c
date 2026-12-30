@@ -15,9 +15,7 @@
 #include "net/wlan/wlan.h"
 #include "net/wlan/wlan_ext_req.h"
 #include "ota/ota.h"
-#ifdef XF16CAM_KEMENT
 #include "xf16cam_kement_ota.h"
-#endif
 #include "sys/sram_heap.h"
 #include "common/framework/net_ctrl.h"
 #include "common/framework/sysinfo.h"
@@ -41,8 +39,12 @@
 #define XF16CAM_HTTP_REQUEST_SIZE (2048)
 #define XF16CAM_HTTP_SCAN_MAX     (12)
 #define XF16CAM_HTTP_STACK_SIZE   (3 * 1024)
-#ifndef XF16CAM_KEMENT
-#define XF16CAM_OTA_MAX_SIZE      (372 * 1024)
+#ifdef XF16CAM_KEMENT
+#define XF16CAM_OTA_MAX_SIZE      XF16CAM_KEMENT_MAX_SIZE
+#define XF16CAM_OTA_TAG_BYTES     XF16CAM_TAG_SIZE
+#else
+#define XF16CAM_OTA_MAX_SIZE      XF16CAM_A9_MAX_SIZE
+#define XF16CAM_OTA_TAG_BYTES     0
 #endif
 #define XF16CAM_HTTP_TIMEOUT_MS   (15000)
 #define XF16CAM_HTTP_HEADER_MS    (5000)
@@ -281,7 +283,16 @@ static void xf16cam_http_send_escaped(int fd, const uint8_t *text, size_t length
 		if (replacement != NULL) {
 			xf16cam_http_send_text(fd, replacement);
 		} else if ((text[i] >= 0x20 && text[i] < 0x7f) || text[i] >= 0x80) {
-			xf16cam_http_send_all(fd, &text[i], 1);
+			size_t first = i;
+			while (i + 1 < length) {
+				uint8_t c = text[i + 1];
+				if (c < 0x20 || c == 0x7f || c == '&' || c == '<' ||
+				    c == '>' || c == '"' || c == '\\')
+					break;
+				++i;
+			}
+			if (xf16cam_http_send_all(fd, &text[first], i - first + 1) < 0)
+				return;
 		} else if (json) {
 			XF16CAM_XIP_FORMAT(encoded, sizeof(encoded), "\\u%04x", text[i]);
 			xf16cam_http_send_text(fd, encoded);
@@ -352,23 +363,25 @@ static void xf16cam_http_previous(int fd, char *buf, size_t size, int json)
 		length = XF16CAM_XIP_FORMAT(buf, size,
 		         "\"previous\":{\"feed_ms\":%lu,\"board_ms\":%lu,\"capture_ms\":%lu,"
 		         "\"frame_ms\":%lu,\"clients\":%lu,\"canary\":%lu,\"exception\":%lu,"
-		         "\"pc\":%lu,\"lr\":%lu,\"cfsr\":%lu},",
+		         "\"pc\":%lu,\"lr\":%lu,\"cfsr\":%lu,\"invalid_mask\":%lu},",
 		         (unsigned long)d[DIAG_FEED], (unsigned long)d[DIAG_BOARD],
 		         (unsigned long)d[DIAG_CAPTURE], (unsigned long)d[DIAG_FRAME],
 		         (unsigned long)d[DIAG_CLIENTS], (unsigned long)d[DIAG_CANARY],
 		         (unsigned long)d[DIAG_EXCEPTION], (unsigned long)d[DIAG_PC],
-		         (unsigned long)d[DIAG_LR], (unsigned long)d[DIAG_CFSR]);
+		         (unsigned long)d[DIAG_LR], (unsigned long)d[DIAG_CFSR],
+		         (unsigned long)xf16cam_diag_invalid_fields());
 	} else {
 		length = XF16CAM_XIP_FORMAT(buf, size,
 		         "<b>Previous boot (ms since start)</b><span>Watchdog feed %lu, board poll %lu, "
 		         "capture %lu, frame %lu</span><b>Clients at last feed</b><span>%lu</span>"
 		         "<b>Previous fault markers</b><span>Stack guard %lu, exception %lu, "
-		         "PC %08lX, LR %08lX, CFSR %08lX</span>",
+		         "PC %08lX, LR %08lX, CFSR %08lX%s</span>",
 		         (unsigned long)d[DIAG_FEED], (unsigned long)d[DIAG_BOARD],
 		         (unsigned long)d[DIAG_CAPTURE], (unsigned long)d[DIAG_FRAME],
 		         (unsigned long)d[DIAG_CLIENTS], (unsigned long)d[DIAG_CANARY],
 		         (unsigned long)d[DIAG_EXCEPTION], (unsigned long)d[DIAG_PC],
-		         (unsigned long)d[DIAG_LR], (unsigned long)d[DIAG_CFSR]);
+		         (unsigned long)d[DIAG_LR], (unsigned long)d[DIAG_CFSR],
+		         xf16cam_diag_invalid_fields() ? " (incomplete)" : "");
 	}
 	if (length > 0 && (size_t)length < size)
 		xf16cam_http_send_all(fd, buf, length);
@@ -433,7 +446,7 @@ static void xf16cam_http_page(int fd)
 	                  config->media_mode == XF16CAM_MEDIA_WEB ? "Browser MJPEG" : "RTSP");
 	xf16cam_http_send_all(fd, dynamic, length);
 	if (config->media_mode == XF16CAM_MEDIA_WEB) {
-		if (camera_available)
+		if (camera_available || xf16cam_camera_seen())
 			XF16CAM_HTTP_SEND_LITERAL(fd,
 			                  "<img id=video alt='Live camera'></div>");
 		else
@@ -485,7 +498,9 @@ static void xf16cam_http_page(int fd)
 					  "}catch(e){}finally{button.disabled=false}return false}"
 					  "async function submitPtz(event,form){event.preventDefault();let button=event.submitter;"
 					  "if(!button)return false;button.disabled=true;let data=new URLSearchParams();"
-					  "data.set(button.name,button.value);try{await fetch(form.action,{method:'POST',body:data})}"
+					  "data.set(button.name,button.value);let status=form.querySelector('output');"
+					  "try{let r=await fetch(form.action,{method:'POST',body:data});"
+					  "status.textContent=r.ok?'Command accepted':await r.text()}catch(e){status.textContent='PTZ request failed'}"
 					  "finally{button.disabled=false}return false}</script>"
 					  );
 	int led_on = xf16cam_board_get_led_on();
@@ -515,7 +530,7 @@ static void xf16cam_http_page(int fd)
 					  "<button name=mode value=left>◀</button>"
 					  "<button name=mode value=home>⦿</button>"
 					  "<button name=mode value=right>▶</button>"
-					  "<span></span><button name=mode value=down>▼</button><span></span></div>"
+					  "<span></span><button name=mode value=down>▼</button><span></span></div><output></output>"
 					  "</form>");
 	#endif
 	XF16CAM_HTTP_SEND_LITERAL(fd,"</div></div>");
@@ -854,7 +869,7 @@ static void xf16cam_http_power_json(int fd)
 }
 
 /* Streamed like the scan endpoint: one small buffer reused for every chunk
- * keeps this off the 4 KiB HTTP stack. "Connection: close" delimits the body,
+ * keeps this off the 3 KiB HTTP stack. "Connection: close" delimits the body,
  * so the missing Content-Length is deliberate. */
 __xip_text
 static void xf16cam_http_system_chunk(int fd, char *body, size_t size, int length)
@@ -1204,17 +1219,18 @@ static int xf16cam_http_ota(int fd, char *body, int body_length, int content_len
 	int written = 0;
 	uint32_t upload_start;
 
-#ifdef XF16CAM_KEMENT
 	/* The outer tag keeps older XR872 updaters from accepting the expanded
 	 * image. Strip it before handing the unmodified AWIH package to the SDK. */
-	char prefix[XF16CAM_TAG_SIZE + IMAGE_HEADER_SIZE];
+	char prefix[XF16CAM_OTA_TAG_BYTES + IMAGE_HEADER_SIZE];
 	int copied = body_length < (int)sizeof(prefix) ? body_length : (int)sizeof(prefix);
+#ifdef XF16CAM_KEMENT
 	if (!xf16cam_kement_layout_ok(image_get_ota_param(), g_flash_size)) {
 		XF16CAM_HTTP_MESSAGE(fd, "409 Conflict", "Kement 4 MiB layout required. Install via UART.");
 		return XF16CAM_HTTP_KEEP_RUNNING;
 	}
-	if (content_length <= (int)(sizeof(prefix) + sizeof(ota_verify_data_t)) || content_length > (int)(XF16CAM_OTA_MAX_SIZE + XF16CAM_TAG_SIZE)) {
-		XF16CAM_HTTP_MESSAGE(fd, "413 Payload Too Large", "Invalid Kement OTA image size.");
+#endif
+	if (content_length <= (int)(sizeof(prefix) + sizeof(ota_verify_data_t)) || content_length > (int)(XF16CAM_OTA_MAX_SIZE + XF16CAM_OTA_TAG_BYTES)) {
+		XF16CAM_HTTP_MESSAGE(fd, "413 Payload Too Large", "Invalid OTA image size.");
 		return XF16CAM_HTTP_KEEP_RUNNING;
 	}
 	memcpy(prefix, body, copied);
@@ -1226,22 +1242,17 @@ static int xf16cam_http_ota(int fd, char *body, int body_length, int content_len
 			return XF16CAM_HTTP_KEEP_RUNNING;
 		copied += n;
 	}
-	if (!xf16cam_kement_package_ok(prefix, content_length)) {
-		XF16CAM_HTTP_MESSAGE(fd, "400 Bad Request", "Use the Kement 4 MiB OTA package.");
+	if (!xf16cam_package_ok(prefix, content_length, XF16CAM_OTA_TAG_BYTES != 0)) {
+		XF16CAM_HTTP_MESSAGE(fd, "400 Bad Request", "Use the matching compressed OTA package for this board.");
 		return XF16CAM_HTTP_KEEP_RUNNING;
 	}
-	content_length -= XF16CAM_TAG_SIZE;
+	content_length -= XF16CAM_OTA_TAG_BYTES;
 	if (body_length >= (int)sizeof(prefix)) {
-		body += XF16CAM_TAG_SIZE;
-		body_length -= XF16CAM_TAG_SIZE;
+		body += XF16CAM_OTA_TAG_BYTES;
+		body_length -= XF16CAM_OTA_TAG_BYTES;
 	} else {
-		body = prefix + XF16CAM_TAG_SIZE;
+		body = prefix + XF16CAM_OTA_TAG_BYTES;
 		body_length = IMAGE_HEADER_SIZE;
-	}
-#endif
-	if (content_length <= 0 || content_length > XF16CAM_OTA_MAX_SIZE) {
-		XF16CAM_HTTP_MESSAGE(fd, "413 Payload Too Large", "Invalid OTA image size.");
-		return XF16CAM_HTTP_KEEP_RUNNING;
 	}
 	if (xf16cam_update_begin() != 0) {
 		XF16CAM_HTTP_MESSAGE(fd, "409 Conflict", "Another firmware or settings update is active.");
@@ -1273,14 +1284,8 @@ static int xf16cam_http_ota(int fd, char *body, int body_length, int content_len
 			goto fail;
 		written += count;
 	}
-#ifdef XF16CAM_KEMENT
-	/* The SDK falls back to VERIFY_NONE if the trailer is missing. */
-	ota_verify_data_t verify;
-	if (ota_get_verify_data(&verify) != OTA_STATUS_OK ||
-	    verify.ov_type != OTA_VERIFY_MD5 || verify.ov_length != 16)
-		goto fail;
-#endif
-	if (ota_push_finish() != OTA_STATUS_OK)
+	/* Require the trailer on the same read used to verify the image. */
+	if (ota_push_finish_md5() != OTA_STATUS_OK)
 		goto fail;
 	{
 		static const char success[] = "Update verified. Rebooting...";
@@ -1377,20 +1382,25 @@ static int xf16cam_http_handle(int fd)
 	if (strcmp(method, "GET") == 0 && strcmp(path, "/") == 0) {
 		xf16cam_http_page(fd);
 	} else if (strcmp(method, "GET") == 0 && strcmp(path, "/stream.mjpeg") == 0) {
-		if (!xf16cam_sensor_available())
-			XF16CAM_HTTP_MESSAGE(fd, "503 Service Unavailable", "No supported camera sensor is available.");
-		else if (xf16cam_config_get()->media_mode != XF16CAM_MEDIA_WEB)
+		/* A transient SCCB failure clears the sensor identity. Acquisition
+		 * owns the retry and its cooldown, including after an idle release. */
+		if (xf16cam_config_get()->media_mode != XF16CAM_MEDIA_WEB) {
 			XF16CAM_HTTP_MESSAGE(fd, "409 Conflict", "Browser video mode is not active.");
-		else if (xf16cam_mjpeg_start(fd) != 0)
-			XF16CAM_HTTP_MESSAGE(fd, "503 Service Unavailable", "Browser video is at the 3-client limit.");
-		else
-			return XF16CAM_HTTP_DETACH_CLIENT;
+		} else {
+			int result = xf16cam_mjpeg_start(fd);
+			if (result == 0)
+				return XF16CAM_HTTP_DETACH_CLIENT;
+			if (result == XF16CAM_MEDIA_FULL)
+				XF16CAM_HTTP_MESSAGE(fd, "503 Service Unavailable", "Browser video is at the 3-client limit.");
+			else
+				XF16CAM_HTTP_MESSAGE(fd, "503 Service Unavailable", "Camera unavailable. Retry in a few seconds.");
+		}
 	} else if (strcmp(method, "GET") == 0 && strcmp(path, "/stream.pcmu") == 0) {
 		if (xf16cam_config_get()->media_mode != XF16CAM_MEDIA_WEB &&
 		    xf16cam_sensor_available())
 			XF16CAM_HTTP_MESSAGE(fd, "409 Conflict", "Browser video mode is not active.");
 		else if (xf16cam_audio_http_start(fd) != 0)
-			XF16CAM_HTTP_MESSAGE(fd, "503 Service Unavailable", "Browser audio is at the 3-client limit.");
+			XF16CAM_HTTP_MESSAGE(fd, "503 Service Unavailable", "Audio unavailable or busy. Retry in a few seconds.");
 		else
 			return XF16CAM_HTTP_DETACH_CLIENT;
 	} else if (strcmp(method, "GET") == 0 && strcmp(path, "/api/scan") == 0) {
@@ -1470,24 +1480,11 @@ static int xf16cam_http_handle(int fd)
 		XF16CAM_HTTP_MESSAGE(fd, "501 Not Implemented", "PTZ is not supported on this board.");
 		return XF16CAM_HTTP_KEEP_RUNNING;
 		#else
-		if (xf16cam_form_value(body, "mode", mode, sizeof(mode)) == 0){
-			if (strcmp(mode, "left") == 0) {
-				ptz_move_left();
-			} else if (strcmp(mode, "right") == 0) {
-				ptz_move_right();
-			} else if (strcmp(mode, "up") == 0) {
-				ptz_move_up();
-			} else if (strcmp(mode, "down") == 0) {
-				ptz_move_down();
-			} else if (strcmp(mode, "home") == 0) {
-				ptz_move_home();
-			} else {
-				XF16CAM_HTTP_MESSAGE(fd, "400 Bad Request", "Invalid PTZ direction.");
-				return XF16CAM_HTTP_KEEP_RUNNING;
-			}
-			XF16CAM_HTTP_MESSAGE(fd, "200 OK", "PTZ command sent.");
-			return XF16CAM_HTTP_KEEP_RUNNING;
-		}
+		if (xf16cam_ptz_submit(mode) != 0)
+			XF16CAM_HTTP_MESSAGE(fd, "503 Service Unavailable", "PTZ busy or unavailable.");
+		else
+			XF16CAM_HTTP_MESSAGE(fd, "200 OK", "PTZ command accepted.");
+		return XF16CAM_HTTP_KEEP_RUNNING;
 		#endif
 	} else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/media") == 0) {
 			if (xf16cam_form_value(body, "mode", mode, sizeof(mode)) != 0 ||
@@ -1609,6 +1606,7 @@ static void xf16cam_http_task(void *arg)
 #ifdef XF16CAM_NET_DIAG
 			++g_http_diag.accept_errors;
 #endif
+			OS_MSleep(50); /* Let idle reclaim deleted workers. */
 			continue;
 		}
 #ifdef XF16CAM_NET_DIAG

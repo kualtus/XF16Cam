@@ -538,6 +538,9 @@ HAL_Status HAL_CSI_JPEG_Deinit(void)
 		pm_unregister_ops(&priv->dev);
 #endif
 
+	/* A timed-out capture may still complete. Mask its IRQ before
+	 * dismantling the context, then clear any pending edge after reset. */
+	HAL_NVIC_DisableIRQ(CSI_JPEG_IRQn);
 	if (priv->jpegCtx) {
 		JpegEncDestory(priv->jpegCtx);
 		priv->jpegCtx = NULL;
@@ -549,6 +552,7 @@ HAL_Status HAL_CSI_JPEG_Deinit(void)
 	HAL_CCM_CSI_JPEG_DisableDevClock();
 	HAL_CCM_BusDisablePeriphClock(CCM_BUS_PERIPH_BIT_CSI_JPEG);
 	HAL_CCM_BusForcePeriphReset(CCM_BUS_PERIPH_BIT_CSI_JPEG);
+	HAL_NVIC_ClearPendingIRQ(CSI_JPEG_IRQn);
 
 	priv->state = CSI_STATE_INVALID;
 

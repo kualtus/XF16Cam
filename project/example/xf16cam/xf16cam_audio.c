@@ -36,6 +36,12 @@ static XF16CamAudioHttpClient g_audio_http_clients[XF16CAM_MAX_PARALLEL_CLIENTS]
 static volatile uint32_t g_audio_http_clients_active;
 static volatile int g_audio_update_quiesced = 1;
 
+/* Override the SDK blocking default. One normal capture period is 20 ms. */
+uint32_t xradio_codec_rx_timeout_ms(void)
+{
+	return 500;
+}
+
 static int xf16cam_audio_send_all(int fd, const void *data, uint32_t length)
 {
 	const uint8_t *cursor = data;
@@ -81,6 +87,7 @@ static void xf16cam_audio_task(void *arg)
 	uint8_t pcmu[XF16CAM_AUDIO_SAMPLES_PER_PACKET];
 	int opened = 0;
 	unsigned int warmup_packets = 0;
+	unsigned int read_failures = 0;
 	(void)arg;
 
 	memset(&config, 0, sizeof(config));
@@ -115,12 +122,11 @@ static void xf16cam_audio_task(void *arg)
 			                      AUDIO_IN_DEV_AMIC, XF16CAM_AUDIO_MIC_LEVEL);
 			if (snd_pcm_open(AUDIO_SND_CARD_DEFAULT, PCM_IN, &config) != 0) {
 				printf("xf16cam audio: AMIC open failed\n");
-				g_audio_info.available = 0;
-				g_audio_update_quiesced = 1;
-				OS_ThreadDelete(&g_audio_thread);
-				return;
+				++g_audio_info.read_errors;
+				goto retry;
 			}
 			opened = 1;
+			read_failures = 0;
 			warmup_packets = XF16CAM_AUDIO_WARMUP_PACKETS;
 			g_audio_info.active = 1;
 			printf("xf16cam audio: AMIC warming for %u ms, gain_level=%u\n",
@@ -138,10 +144,16 @@ static void xf16cam_audio_task(void *arg)
 		}
 		if (snd_pcm_read(AUDIO_SND_CARD_DEFAULT, pcm, sizeof(pcm)) != sizeof(pcm)) {
 			g_audio_info.read_errors++;
-			/* Avoid monopolising the CPU if the input device fails immediately. */
+			if (++read_failures >= 3) {
+				snd_pcm_close(AUDIO_SND_CARD_DEFAULT, PCM_IN);
+				opened = 0;
+				g_audio_info.active = 0;
+				goto retry;
+			}
 			OS_MSleep(20);
 			continue;
 		}
+		read_failures = 0;
 		if (warmup_packets > 0) {
 			/* Preserve the 8 kHz media clock while suppressing the analogue
 			 * startup transient. PCMU 0xff is zero-level silence. */
@@ -166,6 +178,15 @@ static void xf16cam_audio_task(void *arg)
 		OS_ThreadResumeScheduler();
 		g_audio_info.peak = peak;
 		g_audio_info.mean = (uint16_t)(total / XF16CAM_AUDIO_SAMPLES_PER_PACKET);
+		continue;
+
+retry:
+		/* Close HTTP listeners on failure. A surviving RTSP session keeps
+		 * video running and requests a fresh microphone open after backoff. */
+		g_audio_info.available = 0;
+		g_audio_update_quiesced = 1;
+		OS_MSleep(1000);
+		g_audio_info.available = 1;
 	}
 }
 
@@ -227,7 +248,7 @@ static void xf16cam_audio_http_task(void *arg)
 
 	if (xf16cam_audio_send_all(fd, header, sizeof(header) - 1) == 0) {
 		printf("xf16cam WEB audio: PCMU/8000 client connected\n");
-		while (!xf16cam_update_active() && xf16cam_media_client_connected(fd)) {
+		while (g_audio_info.available && !xf16cam_update_active() && xf16cam_media_client_connected(fd)) {
 			int ready = xf16cam_audio_read(&cursor, pcmu, &timestamp);
 			(void)timestamp;
 			if (ready > 0) {

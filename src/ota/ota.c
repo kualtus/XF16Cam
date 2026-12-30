@@ -461,7 +461,7 @@ out:
 	return status;
 }
 
-ota_status_t ota_push_finish(void)
+static ota_status_t ota_push_finish_impl(int require_md5)
 {
 	image_seq_t seq;
 	uint32_t *verify_value;
@@ -493,9 +493,20 @@ ota_status_t ota_push_finish(void)
 		       OTA_CHECK_SECTIONS_PERCENT);
 
 	if (ota_get_verify_data(&verify_data) != OTA_STATUS_OK) {
+		if (require_md5) {
+			status = OTA_STATUS_ERROR;
+			goto out;
+		}
 		verify_type = OTA_VERIFY_NONE;
 		verify_value = NULL;
 	} else {
+#if OTA_OPT_EXTRA_VERIFY_MD5
+		if (require_md5 && (verify_data.ov_type != OTA_VERIFY_MD5 ||
+		                    verify_data.ov_length != 16)) {
+			status = OTA_STATUS_ERROR;
+			goto out;
+		}
+#endif
 		verify_type = verify_data.ov_type;
 		verify_value = (uint32_t *)(verify_data.ov_data);
 	}
@@ -518,6 +529,18 @@ out:
 		       (ota_priv.get_size - ota_skip_size) * OTA_DOWNLOAD_FINISH_PERCENT / img_max_size);
 	return status;
 }
+
+ota_status_t ota_push_finish(void)
+{
+	return ota_push_finish_impl(0);
+}
+
+#if OTA_OPT_EXTRA_VERIFY_MD5
+ota_status_t ota_push_finish_md5(void)
+{
+	return ota_push_finish_impl(1);
+}
+#endif
 
 ota_status_t ota_push_stop(void)
 {

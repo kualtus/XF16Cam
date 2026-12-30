@@ -81,11 +81,11 @@ int xf16cam_storage_refresh(void)
 		g_storage.mounted = 1;
 	}
 	if (xf16cam_storage_read_capacity() != 0) {
-		fs_ctrl_unmount(FS_MNT_DEV_TYPE_SDCARD, 0);
-		g_storage.mounted = 0;
-		xf16cam_rail_release();
+		/* Keep the rail reference until the filesystem actually detaches. */
 		g_storage.total_mb = 0;
 		g_storage.free_mb = 0;
+		if (xf16cam_storage_unmount_locked() != 0)
+			printf("xf16cam SD: capacity read and unmount failed\n");
 		goto out;
 	}
 	printf("xf16cam SD: mounted total=%lu MiB free=%lu MiB\n",

@@ -34,6 +34,12 @@ class TestReport(unittest.TestCase):
         self.assertEqual(result["min_heap_bytes"], 90000)
         self.assertEqual(result["failures"], {"status/TimeoutError": 1, "rtsp/TimeoutError": 1})
 
+    def test_restart_between_polls_and_tick_wrap(self):
+        counts = summarize([sample(0, up=5, errors=5), sample(1, up=40, errors=2)])["counts"]
+        self.assertEqual((counts["suspected_restarts"], counts["errors"]), (1, 2))
+        counts = summarize([sample(0, up=4294950, errors=5), sample(1, up=43, errors=6)])["counts"]
+        self.assertEqual((counts["uptime_wraps"], counts["uptime_drops"], counts["errors"]), (1, 0, 1))
+
     def test_network_evidence(self):
         result = summarize([
             sample(0, up=30, ping=True, net_diag={"pbuf_fail": 1}),

@@ -37,6 +37,12 @@ static void exercise(uint32_t first)
 
 int main(void)
 {
+	/* New packets arrive during each successful 20 ms socket send. */
+	unsigned sent = 0;
+	while (xf16cam_audio_budget(sent, sent * 20U))
+		++sent;
+	assert(sent == 4);
+	assert(!xf16cam_audio_budget(XF16CAM_AUDIO_RING_PACKETS, 0));
 	exercise(0);
 	exercise(UINT32_MAX - 4);
 	exercise(UINT32_MAX / XF16CAM_AUDIO_SAMPLES_PER_PACKET - 1);

@@ -65,8 +65,18 @@ def summarize(samples):
         if heap is not None:
             min_heap = heap if min_heap is None else min(heap, min_heap)
         if previous is not None:
-            restart = row["up"] < previous["up"]
-            counts["uptime_drops"] += int(restart)
+            elapsed = (now - datetime.fromisoformat(previous["utc"])).total_seconds()
+            delta = row["up"] - previous["up"]
+            # Device uptime is a 32-bit millisecond tick, reported in seconds.
+            wrapped = delta < 0 and abs(delta + 2**32 / 1000 - elapsed) <= 5
+            drop = delta < 0 and not wrapped
+            # A reset between polls can still yield a larger uptime. Require
+            # a plausible new boot time and allow for poll latency.
+            suspected = 0 <= delta < elapsed - 5 and row["up"] <= elapsed + 5
+            restart = drop or suspected
+            counts["uptime_drops"] += int(drop)
+            counts["uptime_wraps"] += int(wrapped)
+            counts["suspected_restarts"] += int(suspected)
             for key in ("disconnects", "errors", "audio_errors", *NET_COUNTERS):
                 before, after = counter(previous, key), counter(row, key)
                 if after is not None and before is not None:

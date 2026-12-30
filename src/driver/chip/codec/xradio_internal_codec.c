@@ -985,6 +985,12 @@ static int xradio_dai_hw_free(Audio_Stream_Dir dir)
 }
 
 
+/* Applications with a recovery loop can opt into short reads on DMA loss. */
+__attribute__((weak)) uint32_t xradio_codec_rx_timeout_ms(void)
+{
+	return HAL_WAIT_FOREVER;
+}
+
 static int xradio_codec_ioctl_pcm_read(uint8_t *buf, uint32_t size)
 {
 	uint8_t  xrun_flag;
@@ -1024,7 +1030,13 @@ static int xradio_codec_ioctl_pcm_read(uint8_t *buf, uint32_t size)
 			/* wait DMA transport end */
 			xradio_codec_priv->isRxSemaphore = true;
 			HAL_EnableIRQ();
-			HAL_SemaphoreWait(&(xradio_codec_priv->rxReady), HAL_WAIT_FOREVER);
+			if (HAL_SemaphoreWait(&xradio_codec_priv->rxReady,
+			                      xradio_codec_rx_timeout_ms()) != HAL_OK) {
+				HAL_DisableIRQ();
+				xradio_codec_priv->isRxSemaphore = false;
+				HAL_EnableIRQ();
+				return read_total;
+			}
 			HAL_DisableIRQ();
 
 			if (xradio_codec_priv->rxHalfCallCount && xradio_codec_priv->rxEndCallCount) {

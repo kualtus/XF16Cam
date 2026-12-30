@@ -152,6 +152,10 @@ ota_status_t ota_push_data(uint8_t *data, uint32_t size);
  * @retval ota_status_t, OTA_STATUS_OK on success
  */
 ota_status_t ota_push_finish(void);
+#if OTA_OPT_EXTRA_VERIFY_MD5
+/* For products whose package format requires a readable MD5 trailer. */
+ota_status_t ota_push_finish_md5(void);
+#endif
 
 /**
  * @brief The stop operation of pushing the image file
